@@ -108,6 +108,15 @@ def build_cases(source: Path = SOURCE, *, today: date | None = None) -> dict:
             if not any((value or "").strip() for value in row.values()):
                 continue
             row = {key: (value or "").strip() for key, value in row.items()}
+
+            # Fail closed on per-person identifiers before anything else runs. The
+            # module contract is that A-Numbers never reach the published feed, but
+            # the check used to cover `public_summary` only -- while `region`,
+            # `contribution_recipient`, `case_id` and both URLs are also published
+            # verbatim, so an A-Number in any of them shipped silently. DETCTR-18.
+            for field, value in row.items():
+                if A_NUMBER.search(value):
+                    _fail(row_number, f"{field} appears to contain an A-Number")
             case_id = row["case_id"]
             if not CASE_ID.fullmatch(case_id):
                 _fail(row_number, "case_id must be BF- followed by 6-16 letters or digits")
