@@ -166,6 +166,34 @@ def _publish() -> bool:
     return True
 
 
+def _report_schema_drift() -> None:
+    """Say what upstream changed, right after fetching and before the build.
+
+    DETCTR-36. Printed rather than raised: a breaking change stops the build a
+    moment later at the loader anyway, with the same column named, and a notice
+    must never be able to stop a refresh. The point of printing here is that the
+    message lands next to the fetch summary — where you look when a refresh
+    behaves oddly — instead of only in a traceback.
+
+    A source that cannot be loaded at all is not this function's problem and must
+    not be turned into one; the build reports that in its own words.
+    """
+    from .schema import check_all
+
+    try:
+        reports = check_all()
+    except Exception as exc:                      # noqa: BLE001 - see docstring
+        print(f"schema check      skipped ({type(exc).__name__}: {exc})")
+        return
+
+    findings = [finding for report in reports for finding in report.findings]
+    if not findings:
+        print("schema check      no upstream schema changes")
+        return
+    for finding in findings:
+        print(f"schema check      {finding}")
+
+
 def refresh(*, publish: bool, force: bool, skip_fetch: bool, skip_stays: bool) -> int:
     RAW.mkdir(parents=True, exist_ok=True)
     lock_path = RAW / "refresh.lock"
@@ -182,6 +210,8 @@ def refresh(*, publish: bool, force: bool, skip_fetch: bool, skip_stays: bool) -
         for result in fetch_results:
             status = "updated" if result.changed else "unchanged"
             print(f"{result.key:18s} {status}")
+
+        _report_schema_drift()
 
         fingerprint = _source_fingerprint()
         outputs_missing = any(not (PUBLIC_DATA / name).exists() for name in PUBLIC_FILES)

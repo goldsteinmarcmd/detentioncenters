@@ -67,6 +67,20 @@ def _newest_ice_raw() -> Path:
     return max(dated, key=lambda item: item[0])[1]
 
 
+def _check_schema(df: pd.DataFrame, key: str) -> None:
+    """Fail here, naming the column, rather than several modules downstream.
+
+    Only breaking findings raise — a column this pipeline reads being gone or
+    unusable. Notices (a new upstream column, an unread one withdrawn) are
+    deliberately silent on the load path: they are for `python -m pipeline.schema`
+    and the refresh summary, not for interrupting every caller of a loader.
+    Imported lazily because `pipeline.schema` imports this module.
+    """
+    from .schema import SCHEMAS, check_schema
+
+    check_schema(df, SCHEMAS[key]).raise_if_breaking()
+
+
 def _manifest_entry(key: str) -> dict:
     if not SOURCE_MANIFEST.exists():
         return {}
@@ -77,16 +91,22 @@ def _manifest_entry(key: str) -> dict:
     return payload.get("sources", {}).get(key, {})
 
 
-def load_ddp_facilities() -> tuple[pd.DataFrame, Provenance]:
+def load_ddp_facilities(check: bool = True) -> tuple[pd.DataFrame, Provenance]:
     """DDP facility registry — the spine. 844 rows, one per facility.
 
     Accepts either the plain parquet or the `-sf` (simple-features) variant; the sf
     file carries an extra WKB `geometry` column that duplicates latitude/longitude,
     so it is dropped rather than carried through the pipeline.
+
+    `check=False` skips the schema contract, for callers whose whole job is to
+    inspect the schema (`pipeline.schema`) and would otherwise recurse.
     """
     path = _newest_raw("facilities-latest*.parquet")
     df = pd.read_parquet(path)
     df = df.drop(columns=[c for c in ("geometry",) if c in df.columns])
+
+    if check:
+        _check_schema(df, "ddp_facilities")
 
     # 2 of 844 rows have no facility code. They still represent real facilities, so
     # they get a synthetic key rather than being dropped (CLAUDE.md, Conventions).
@@ -119,13 +139,15 @@ def load_ddp_facilities() -> tuple[pd.DataFrame, Provenance]:
     return df, prov
 
 
-def load_ice_facilities() -> tuple[pd.DataFrame, Provenance]:
+def load_ice_facilities(check: bool = True) -> tuple[pd.DataFrame, Provenance]:
     """ICE detention statistics — the `Facilities FY##` sheet.
 
     Only lists facilities with a population count greater than zero, which is why this
     is ~208 rows against DDP's 844. The header row has moved between fiscal years, so
     it is located by scanning for the row carrying both `Name` and `Address` rather
     than hardcoded.
+
+    `check=False` skips the schema contract; see `load_ddp_facilities`.
     """
     path = _newest_ice_raw()
     sheet = _facilities_sheet_name(path)
@@ -134,6 +156,9 @@ def load_ice_facilities() -> tuple[pd.DataFrame, Provenance]:
     header_row = _find_header_row(probe)
     df = pd.read_excel(path, sheet_name=sheet, header=header_row)
     df = df[df["Name"].notna()].reset_index(drop=True)
+
+    if check:
+        _check_schema(df, "ice_facilities")
 
     source_meta = _manifest_entry("ice_facilities")
     prov = Provenance(
