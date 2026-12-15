@@ -4,7 +4,14 @@ Downloads are written to a temporary file, checked for the expected format and
 schema, and only then moved into the raw cache. The manifest is local-only: it records
 retrieval metadata without putting individual-level source data in Git.
 
+Every validated release is also hard-linked into ``pipeline/data/raw/archive``
+before the next one can replace it, so a historical rebuild survives an upstream
+file being withdrawn or overwritten in place -- which is how both DDP and ICE
+publish. The archive is never pruned automatically; ``--archive`` reports what it
+holds, and how much disk it is using.
+
     python -m pipeline.fetch
+    python -m pipeline.fetch --archive
 """
 
 from __future__ import annotations
@@ -15,6 +22,7 @@ import html
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import urllib.error
@@ -29,6 +37,7 @@ import pandas as pd
 import pyarrow.parquet as pq
 
 from .sources import (
+    ARCHIVE,
     DDP_FACILITIES_URL,
     ICE_DETENTION_PAGE,
     RAW,
@@ -136,6 +145,69 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _archive_name(target: Path, digest: str, published_at: str | None) -> str:
+    """Archive filename: stem, release date, and a short content hash.
+
+    The date is the upstream release date where one is known, and the retrieval
+    date otherwise -- ICE's spreadsheet carries its date in the filename, but the
+    Census gazetteer is only "2024". The hash makes the name unique even when two
+    distinct releases share a date, and makes an accidental duplicate obvious.
+    """
+    stamp = (published_at or "")[:10] or datetime.now(timezone.utc).date().isoformat()
+    stamp = re.sub(r"[^0-9-]", "", stamp) or "undated"
+    return f"{target.stem}.{stamp}.{digest[:12]}{target.suffix}"
+
+
+def _archive_release(
+    target: Path, digest: str, published_at: str | None = None
+) -> Path | None:
+    """Keep a copy of this release so a later one cannot overwrite it.
+
+    ``_download`` replaces ``target`` in place, so without this the previous
+    release's bytes are gone the moment a new one validates -- and DDP and ICE
+    both publish to a single "latest" path, replacing rather than versioning.
+    That makes a historical rebuild impossible once upstream moves on, which is
+    what this exists to prevent (DETCTR-37).
+
+    Hard-linked, not copied: the archive entry for the current release shares
+    the file's blocks, so keeping it costs nothing until the next release
+    arrives and ``os.replace`` gives ``target`` a new inode. The link survives
+    with the old content. Copying is the fallback where linking is unsupported.
+
+    Called on every fetch, not only on change, so a release already sitting in
+    the cache before archiving existed is captured before it can be replaced.
+    Re-archiving is a no-op: the name carries the content hash, so identical
+    bytes resolve to a path that already exists.
+
+    Never fatal. Losing an archive copy must not fail a build -- returns None.
+    """
+    if not target.exists():
+        return None
+    destination = ARCHIVE / _archive_name(target, digest, published_at)
+    if destination.exists():
+        return destination
+    try:
+        ARCHIVE.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(target, destination)
+        except OSError:
+            temp = destination.with_suffix(destination.suffix + ".partial")
+            shutil.copy2(target, temp)
+            os.replace(temp, destination)
+    except OSError as exc:
+        print(f"warning: could not archive {target.name}: {exc}")
+        return None
+    return destination
+
+
+def archived_releases(stem: str | None = None) -> list[Path]:
+    """Archived releases, oldest name first; optionally for one source stem."""
+    if not ARCHIVE.exists():
+        return []
+    pattern = f"{stem}.*" if stem else "*"
+    return sorted(p for p in ARCHIVE.glob(pattern) if p.is_file())
+
+
 def _github_version(
     api_url: str,
     previous_date: str | None,
@@ -163,6 +235,9 @@ def _reuse_current_version(
     if previous.get("sha256") and digest != previous["sha256"]:
         return None
     previous["checked_at"] = _now()
+    archived = _archive_release(target, digest, previous.get("published_at"))
+    if archived:
+        previous["archived_as"] = archived.name
     manifest["sources"][key] = previous
     _save_manifest(manifest)
     return FetchResult(key, target, False, target.stat().st_size, digest)
@@ -209,6 +284,11 @@ def _download(
             previous["published_at"] = published_at
         if version_id:
             previous["version_id"] = version_id
+        archived = _archive_release(
+            target, current_sha, previous.get("published_at")
+        )
+        if archived:
+            previous["archived_as"] = archived.name
         manifest["sources"][key] = previous
         _save_manifest(manifest)
         return FetchResult(key, target, False, target.stat().st_size, current_sha)
@@ -241,6 +321,9 @@ def _download(
             "published_at": published_at or previous.get("published_at"),
             "version_id": version_id or previous.get("version_id"),
         }
+        archived = _archive_release(target, digest, entry["published_at"])
+        if archived:
+            entry["archived_as"] = archived.name
         manifest["sources"][key] = entry
         _save_manifest(manifest)
         return FetchResult(key, target, changed, entry["bytes"], digest)
@@ -305,6 +388,9 @@ def _download_ice_with_curl(
             "published_at": published_at or previous.get("published_at"),
             "version_id": version_id or previous.get("version_id"),
         }
+        archived = _archive_release(target, digest, entry["published_at"])
+        if archived:
+            entry["archived_as"] = archived.name
         manifest["sources"][key] = entry
         _save_manifest(manifest)
         return FetchResult(key, target, changed, entry["bytes"], digest)
@@ -564,7 +650,25 @@ def main() -> int:
         action="store_true",
         help="Do not check the large detention-stays source on this run.",
     )
+    parser.add_argument(
+        "--archive",
+        action="store_true",
+        help="List the archived raw releases and exit, without fetching.",
+    )
     args = parser.parse_args()
+
+    if args.archive:
+        archived = archived_releases()
+        if not archived:
+            print(f"No archived releases yet in {ARCHIVE}")
+            return 0
+        total = 0
+        for path in archived:
+            size = path.stat().st_size
+            total += size
+            print(f"{path.name:60s} {size / 1024 / 1024:8.1f} MB")
+        print(f"{len(archived)} release(s), {total / 1024 / 1024:.1f} MB in {ARCHIVE}")
+        return 0
 
     for result in fetch_all(skip_stays=args.skip_stays):
         state = "updated" if result.changed else "unchanged"

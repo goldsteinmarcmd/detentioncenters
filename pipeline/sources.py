@@ -16,6 +16,10 @@ from pathlib import Path
 import pandas as pd
 
 RAW = Path(__file__).parent / "data" / "raw"
+# Every raw release ever fetched, kept so a historical build stays possible after
+# an upstream file is replaced or withdrawn. Inside RAW, so the existing
+# .gitignore rule covers it and no source bytes reach Git.
+ARCHIVE = RAW / "archive"
 MANUAL = Path(__file__).parent / "data" / "manual"
 
 DDP_FACILITIES_URL = (
